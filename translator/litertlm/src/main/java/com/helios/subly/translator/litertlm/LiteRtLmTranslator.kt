@@ -22,17 +22,22 @@ import com.helios.subly.core.model.ModelPrepState
 import com.helios.subly.translator.api.IncrementalTranslator
 import com.helios.subly.translator.api.SublyTranslator
 import com.helios.subly.translator.api.TranslationSegment
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
 /**
@@ -72,6 +77,16 @@ import kotlin.math.min
  * generation and [release] take [inferenceLock], so the engine is never freed
  * mid-inference; [release] cancels the running generation first, so it waits
  * for at most the current token rather than a whole caption.
+ *
+ * Native objects are closed in the order LiteRT-LM needs, because its
+ * `close` frees memory without checking what still uses it:
+ *  - a generation holds the lock until the native side reports it ended,
+ *    including after a cancel, so no conversation is closed or reused while
+ *    it still decodes;
+ *  - [release] closes every open conversation before the engine;
+ *  - an engine that finishes initialising after a [release] is closed
+ *    instead of kept: `Engine.initialize()` blocks for seconds and cannot be
+ *    interrupted, so the release returns before the engine exists.
  */
 class LiteRtLmTranslator internal constructor(
     private val context: Context,
@@ -147,6 +162,16 @@ class LiteRtLmTranslator internal constructor(
     @Volatile
     private var activeConversation: LlmConversation? = null
 
+    /** Segments' conversations not yet closed, which [release] closes before the engine. */
+    private val openConversations = HashSet<LlmConversation>()
+
+    /** Bumped by every [release]; a preparation that sees it change drops its engine. */
+    private val releases = AtomicInteger()
+
+    /** True while [release] waits for the lock, so a queued generation does not start. */
+    @Volatile
+    private var releasing = false
+
     override suspend fun translate(text: String): String {
         val source = text.trim()
         check(engine != null) { "Translator not prepared. Call prepareModel first." }
@@ -154,7 +179,7 @@ class LiteRtLmTranslator internal constructor(
 
         return inferenceLock.withLock {
             withContext(Dispatchers.Default) {
-                val activeEngine = engine
+                val activeEngine = engine?.takeUnless { releasing }
                     ?: throw IllegalStateException("Translator was released mid-translation.")
 
                 // A fresh conversation per caption. Reusing one would let the
@@ -196,17 +221,20 @@ class LiteRtLmTranslator internal constructor(
             if (piece.isEmpty()) return@flow
 
             inferenceLock.withLock {
-                val activeEngine = engine
+                val activeEngine = engine?.takeUnless { releasing }
                     ?: throw IllegalStateException("Translator was released mid-translation.")
                 // A model that cannot extend a conversation translates each
                 // piece in a conversation of its own.
                 if (model.promptStyle == LiteRtLmModel.PromptStyle.HY_MT) {
-                    conversation?.let { runCatching { it.close() } }
+                    conversation?.let { closeConversation(it) }
                     conversation = null
                 }
                 val conv = conversation
                     ?: activeEngine.createConversation(requireNotNull(incrementalConfig))
-                        .also { conversation = it }
+                        .also {
+                            conversation = it
+                            synchronized(openConversations) { openConversations += it }
+                        }
 
                 var raw = ""
                 activeConversation = conv
@@ -245,32 +273,55 @@ class LiteRtLmTranslator internal constructor(
             }
             val conv = conversation ?: return
             conversation = null
-            runCatching { conv.close() }
+            closeConversation(conv)
         }
+    }
+
+    /** Closes [conversation] unless [release] already has. */
+    private fun closeConversation(conversation: LlmConversation) {
+        val open = synchronized(openConversations) { openConversations.remove(conversation) }
+        if (open) runCatching { conversation.close() }
     }
 
     /**
      * Bridges LiteRT-LM's callback streaming into a flow of text chunks.
-     * Cancelling the collector cancels the native generation.
+     *
+     * Cancelling the collector cancels the native generation, and the flow
+     * completes only once the native side reports it ended: `cancelProcess`
+     * asks the decoder to stop and returns before it has. Completing earlier
+     * would let the caller close the conversation, or start the next
+     * generation, while the last decode step still runs.
      */
-    private fun streamTokens(conversation: LlmConversation, text: String): Flow<String> = callbackFlow {
+    private fun streamTokens(conversation: LlmConversation, text: String): Flow<String> = flow {
+        val chunks = Channel<String>(Channel.UNLIMITED)
+        val ended = CompletableDeferred<Unit>()
         conversation.sendMessageAsync(
             text,
             object : LlmConversation.Callback {
                 override fun onText(text: String) {
-                    trySend(text)
+                    chunks.trySend(text)
                 }
 
                 override fun onDone() {
-                    close()
+                    chunks.close()
+                    ended.complete(Unit)
                 }
 
                 override fun onError(throwable: Throwable) {
-                    close(throwable)
+                    chunks.close(throwable)
+                    ended.complete(Unit)
                 }
             },
         )
-        awaitClose { runCatching { conversation.cancelProcess() } }
+        try {
+            for (chunk in chunks) emit(chunk)
+        } finally {
+            if (!ended.isCompleted) {
+                runCatching { conversation.cancelProcess() }
+                val stopped = withContext(NonCancellable) { withTimeoutOrNull(CANCEL_WAIT_MS) { ended.await() } }
+                if (stopped == null) Log.w(TAG, "Generation still running ${CANCEL_WAIT_MS}ms after cancelProcess")
+            }
+        }
     }
 
     /**
@@ -360,10 +411,12 @@ class LiteRtLmTranslator internal constructor(
 
         emit(ModelPrepState.Preparing(0.92f))
 
+        val releasesAtStart = releases.get()
         val attempts = ArrayList<BackendAttempt>()
         var created: LlmEngine? = null
         var lastError: Throwable? = null
         for (delegate in delegateOrder()) {
+            if (releases.get() != releasesAtStart) break
             val (attempt, result) = tryDelegate(delegate)
             attempts.add(attempt)
             if (result.isSuccess) {
@@ -371,6 +424,11 @@ class LiteRtLmTranslator internal constructor(
                 break
             }
             lastError = result.exceptionOrNull()
+        }
+
+        if (created == null && releases.get() != releasesAtStart) {
+            emit(ModelPrepState.Error(IllegalStateException("Translator was released while its engine initialised.")))
+            return@flow
         }
 
         if (created == null) {
@@ -394,7 +452,19 @@ class LiteRtLmTranslator internal constructor(
             active = attempts.last().delegate,
             attempts = attempts,
         )
-        inferenceLock.withLock { engine = created }
+        // Engine init cannot be interrupted, so a release or cancel during it
+        // returned before this engine existed: nothing else would close it.
+        val kept = inferenceLock.withLock {
+            val wanted = releases.get() == releasesAtStart && currentCoroutineContext().isActive
+            if (wanted) engine = created
+            wanted
+        }
+        if (!kept) {
+            runCatching { created.close() }
+            Log.i(TAG, "Closed an engine that finished initialising after a release")
+            emit(ModelPrepState.Error(IllegalStateException("Translator was released while its engine initialised.")))
+            return@flow
+        }
         accelerationReport = report
         Log.i(
             TAG,
@@ -512,14 +582,24 @@ class LiteRtLmTranslator internal constructor(
     private fun File.readTextOrNull(): String? = if (exists()) runCatching { readText() }.getOrNull() else null
 
     override fun release() {
-        runCatching { activeConversation?.cancelProcess() }
-        runBlocking {
-            inferenceLock.withLock {
-                runCatching { engine?.close() }
-                engine = null
-                conversationConfig = null
-                incrementalConfig = null
+        releases.incrementAndGet()
+        releasing = true
+        try {
+            runCatching { activeConversation?.cancelProcess() }
+            runBlocking {
+                inferenceLock.withLock {
+                    val open = synchronized(openConversations) {
+                        openConversations.toList().also { openConversations.clear() }
+                    }
+                    open.forEach { runCatching { it.close() } }
+                    runCatching { engine?.close() }
+                    engine = null
+                    conversationConfig = null
+                    incrementalConfig = null
+                }
             }
+        } finally {
+            releasing = false
         }
     }
 
@@ -558,6 +638,12 @@ class LiteRtLmTranslator internal constructor(
          * translation. Unproven on larger models, so it is opt-in.
          */
         const val DEFAULT_CONTEXT_LINES = 0
+
+        /**
+         * How long a cancelled generation may take to stop before its lock is
+         * given up anyway; a decode step takes milliseconds.
+         */
+        const val CANCEL_WAIT_MS = 1_000L
 
         /** The delegate probe only needs to see decode run. */
         const val PROBE_OUTPUT_TOKENS = 4
