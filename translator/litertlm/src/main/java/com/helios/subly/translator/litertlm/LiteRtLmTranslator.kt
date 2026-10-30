@@ -4,16 +4,11 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
-import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
-import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
-import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.ExperimentalApi
 import com.google.ai.edge.litertlm.ExperimentalFlags
-import com.google.ai.edge.litertlm.Message
-import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.helios.subly.core.downloader.ModelDownloader
 import com.helios.subly.core.downloader.OkHttpModelDownloader
@@ -86,6 +81,7 @@ class LiteRtLmTranslator internal constructor(
     private val preferredDelegates: List<DelegateType>,
     private val contextLines: Int = DEFAULT_CONTEXT_LINES,
     private val speculativeDecoding: Boolean = model.speculativeDecoding,
+    private val engineFactory: LlmEngineFactory = LiteRtLmEngineFactory,
 ) : SublyTranslator, IncrementalTranslator, AccelerationAware {
 
     /**
@@ -127,7 +123,7 @@ class LiteRtLmTranslator internal constructor(
         private set
 
     @Volatile
-    private var engine: Engine? = null
+    private var engine: LlmEngine? = null
 
     /** Rebuilt per language pair; the engine itself is pair-agnostic. */
     @Volatile
@@ -149,7 +145,7 @@ class LiteRtLmTranslator internal constructor(
 
     /** The conversation generating right now, so [release] can cancel it. */
     @Volatile
-    private var activeConversation: Conversation? = null
+    private var activeConversation: LlmConversation? = null
 
     override suspend fun translate(text: String): String {
         val source = text.trim()
@@ -168,7 +164,7 @@ class LiteRtLmTranslator internal constructor(
                 val conversation = activeEngine.createConversation(requireNotNull(conversationConfig))
                 activeConversation = conversation
                 val raw = try {
-                    textOf(conversation.sendMessage(request(source)))
+                    conversation.sendMessage(request(source))
                 } finally {
                     activeConversation = null
                     conversation.close()
@@ -188,7 +184,7 @@ class LiteRtLmTranslator internal constructor(
      * an abandoned, never-used segment costs nothing.
      */
     private inner class Segment : TranslationSegment {
-        private var conversation: Conversation? = null
+        private var conversation: LlmConversation? = null
         private val sources = ArrayList<String>()
         private val translations = ArrayList<String>()
 
@@ -257,12 +253,12 @@ class LiteRtLmTranslator internal constructor(
      * Bridges LiteRT-LM's callback streaming into a flow of text chunks.
      * Cancelling the collector cancels the native generation.
      */
-    private fun streamTokens(conversation: Conversation, text: String): Flow<String> = callbackFlow {
+    private fun streamTokens(conversation: LlmConversation, text: String): Flow<String> = callbackFlow {
         conversation.sendMessageAsync(
             text,
-            object : MessageCallback {
-                override fun onMessage(message: Message) {
-                    trySend(textOf(message))
+            object : LlmConversation.Callback {
+                override fun onText(text: String) {
+                    trySend(text)
                 }
 
                 override fun onDone() {
@@ -365,7 +361,7 @@ class LiteRtLmTranslator internal constructor(
         emit(ModelPrepState.Preparing(0.92f))
 
         val attempts = ArrayList<BackendAttempt>()
-        var created: Engine? = null
+        var created: LlmEngine? = null
         var lastError: Throwable? = null
         for (delegate in delegateOrder()) {
             val (attempt, result) = tryDelegate(delegate)
@@ -416,7 +412,7 @@ class LiteRtLmTranslator internal constructor(
      * Initialises an engine on [delegate] and proves it with a tiny
      * generation, under a crash marker.
      */
-    private fun tryDelegate(delegate: DelegateType): Pair<BackendAttempt, Result<Engine>> {
+    private fun tryDelegate(delegate: DelegateType): Pair<BackendAttempt, Result<LlmEngine>> {
         val guard = DelegateCrashGuard(context, crashMarker(delegate))
         if (delegate != DelegateType.CPU) {
             guard.skipReason()?.let { note ->
@@ -433,7 +429,7 @@ class LiteRtLmTranslator internal constructor(
             // initialised at a time (under the crash guard above).
             @OptIn(ExperimentalApi::class)
             ExperimentalFlags.enableSpeculativeDecoding = speculativeDecoding
-            val candidate = Engine(
+            val candidate = engineFactory.create(
                 EngineConfig(
                     modelPath = loader.modelFile(model).absolutePath,
                     backend = backendFor(delegate),
@@ -547,12 +543,6 @@ class LiteRtLmTranslator internal constructor(
         // extra token is real wall-clock time on the audio pipeline.
         maxOutputToken = maxOutputTokens,
     )
-
-    /** Concatenates the text parts of a model reply, ignoring other content. */
-    private fun textOf(message: Message): String =
-        message.contents.contents
-            .filterIsInstance<Content.Text>()
-            .joinToString(separator = "") { it.text }
 
     private companion object {
         const val TAG = "LiteRtLmTranslator"
