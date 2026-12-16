@@ -82,7 +82,9 @@ import java.util.concurrent.CopyOnWriteArrayList
  * Optional runner arguments: `latencyAsr` (`vosk`, default, or `whisper`),
  * `latencyClips` (comma-separated clip ids), `latencyWhisperGpu`
  * (`false` keeps whisper on the CPU), `latencyTarget` (overrides the
- * per-clip target language) and `latencyMode=baseline`, which hides
+ * per-clip target language), `latencyTrailingSilenceMs` (silence after the
+ * clip, default 2000; longer shows what a final pause costs without the
+ * end-of-stream flush) and `latencyMode=baseline`, which hides
  * the translator's incremental interface so the session translates finals
  * inline, one call per sentence: the pipeline as it was before streaming
  * translation, measured on the same device, models and clips.
@@ -182,7 +184,8 @@ class StreamingLatencyBenchmarkTest {
         val target = args.getString("latencyTarget") ?: if (source == "en") "vi" else "en"
         val audio = copyAssetToCache(requireNotNull(clip.audio))
         val tracker = VoicedFrameTracker()
-        val capture = FileAudioCapture(audio)
+        val capture = args.getString("latencyTrailingSilenceMs")?.let { FileAudioCapture(audio, it.toInt()) }
+            ?: FileAudioCapture(audio)
 
         fun failed(reason: String) = ClipLatency(
             clipId = requireNotNull(clip.id), language = source, target = target,
@@ -255,7 +258,7 @@ class StreamingLatencyBenchmarkTest {
                     // (tens of seconds of) preparation above.
                     lastActivityAt = SystemClock.elapsedRealtime()
                     val deadline = SystemClock.elapsedRealtime() +
-                        clip.durationSec * 1_000L + FileAudioCapture.TRAILING_SILENCE_MS + PIPELINE_SLACK_MS
+                        clip.durationSec * 1_000L + capture.trailingSilenceMs + PIPELINE_SLACK_MS
                     while (SystemClock.elapsedRealtime() < deadline) {
                         val state = session.state.value
                         if (state is EngineState.Error) return failed("pipeline failed: ${state.error}")

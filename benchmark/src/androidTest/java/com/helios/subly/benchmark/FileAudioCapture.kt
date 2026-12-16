@@ -23,13 +23,20 @@ import kotlin.math.abs
  * mp4's audio track and emits it exactly as the production capture would —
  * mono 16 kHz [AudioFrame]s in 50 ms chunks, paced at real time (streaming
  * engines and Whisper's silence-based segmenter assume a live rate), followed
- * by [TRAILING_SILENCE_MS] of silence so segmenters flush the last sentence,
+ * by [trailingSilenceMs] of silence so segmenters flush the last sentence,
  * after which the flow completes.
+ *
+ * The default 2 s silence also ends the stream soon after the clip, and the
+ * session flushes pooled text at end of stream. A live user never ends the
+ * stream, so a longer [trailingSilenceMs] shows what a pause costs in the app.
  *
  * The whole clip is decoded up front (a 2-minute clip is ~4 MB of PCM), which
  * keeps the emission loop trivially simple and the pacing exact.
  */
-class FileAudioCapture(private val file: File) : ProjectionlessAudioCapture {
+class FileAudioCapture(
+    private val file: File,
+    val trailingSilenceMs: Int = TRAILING_SILENCE_MS,
+) : ProjectionlessAudioCapture {
 
     private val _finished = CompletableDeferred<Unit>()
 
@@ -78,7 +85,7 @@ class FileAudioCapture(private val file: File) : ProjectionlessAudioCapture {
             paceAndEmit(pcm.copyOfRange(offset, end))
             offset = end
         }
-        repeat(TRAILING_SILENCE_MS / FRAME_DURATION_MS) {
+        repeat(trailingSilenceMs / FRAME_DURATION_MS) {
             paceAndEmit(ShortArray(FRAME_SIZE_SAMPLES))
         }
         _finished.complete(Unit)
