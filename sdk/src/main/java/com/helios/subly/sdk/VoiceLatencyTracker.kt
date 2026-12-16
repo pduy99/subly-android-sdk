@@ -31,6 +31,13 @@ internal class VoiceLatencyTracker(
     private var startNanos = -1L
     private var lastVoicedNanos = -1L
 
+    /**
+     * Last voiced frame before the newest recogniser final. Text the session
+     * pools from that final and commits later ended here, not at whatever
+     * was spoken since.
+     */
+    private var lastFinalVoicedNanos = -1L
+
     /** The sentence being spoken: everything since the last ASR final. */
     private var open = Open()
 
@@ -64,14 +71,23 @@ internal class VoiceLatencyTracker(
         if (open.onsetNanos < 0) open.onsetNanos = now
     }
 
-    /** A sentence was committed by the recogniser and handed to translation. */
+    /** The recogniser produced a final, whether or not it was committed. */
     @Synchronized
-    fun onAsrFinal(text: String) {
+    fun onRecogniserFinal() {
+        lastFinalVoicedNanos = lastVoicedNanos
+    }
+
+    /**
+     * A sentence was committed and handed to translation. [fromPool]: it was
+     * held back from an earlier final, so its speech ended at that final.
+     */
+    @Synchronized
+    fun onAsrFinal(text: String, fromPool: Boolean = false) {
         val now = nanoTime()
         pending += Sentence(
             text = normalise(text),
             onsetNanos = open.onsetNanos,
-            endNanos = lastVoicedNanos,
+            endNanos = if (fromPool && lastFinalVoicedNanos >= 0) lastFinalVoicedNanos else lastVoicedNanos,
             asrFinalNanos = now,
             firstTextNanos = open.firstTextNanos,
             firstTranslationNanos = open.firstTranslationNanos,

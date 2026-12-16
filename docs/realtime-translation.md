@@ -146,3 +146,43 @@ To repeat the A/B:
   -Pandroid.testInstrumentationRunnerArguments.probeSpeculative=false   # then =true
 benchmark/tools/translator_probe_report.py
 ```
+
+## The sentence before a pause (Galaxy S10)
+
+On the S10 the translator is ML Kit, at 40-130 ms per sentence, so recognition is about 91% of the time from speech end to caption (en, zh, vi, two FLEURS clips each).
+Most of it came from a few sentences: the ones followed by a pause.
+
+`StreamingLatencyBenchmarkTest` hid the worst of it.
+It ended the audio stream 2 s after each clip, and the session flushes pooled text at end of stream; a live user never ends the stream.
+`latencyTrailingSilenceMs=12000` gives the pipeline 12 s of silence instead, which is what a pause costs in the app.
+
+What happened, on English and Spanish (the Kroko models):
+- Kroko leaves the full stop out of most finals and writes it at the start of the next utterance, so those finals arrive with `endsSentence = false` and are pooled.
+- When the speaker stopped, the pool waited `CONTINUATION_FLUSH_MS` (7 s, sized for whisper's gaps between finals).
+- When the speaker went on, the pooled sentence waited for the next utterance's final: its whole length plus the endpoint. On `fleurs_es_04` that merged two sentences into one 258-character caption, the first committed 17 s after it was spoken.
+- `stripLeadingPunctuation` threw away the leading full stop that said the pooled sentence had ended.
+- A flush that a partial interrupted while it was translating lost its sentence: the text was already out of the pool.
+
+Changes:
+- `AsrResult.Partial/Final.closesPrevious`: `SherpaOnnxTranscriber` reports an utterance that opened with a terminator, and the session commits the pooled sentence on that utterance's first partial.
+- `SublyAsr.resumesWithPartials`: streaming recognisers report resumed speech as a partial, which cancels the idle flush, so they get `STREAMING_IDLE_FLUSH_MS` instead of 3 or 7 s.
+- The flush emits outside the job a partial cancels.
+- `VoiceLatencyTracker` times a pooled sentence from the final it was pooled from, not from the speech that followed it, which had under-reported these sentences.
+- `asr_final` and `asr_resume` bench metrics record how long resumed speech takes to show up after a pooled final.
+
+Sizing the timeout: after a pooled final, speech that went on showed up 1.17-1.34 s later (n=10 in English, n=10 in Spanish), whether the pause was inside a sentence or between two.
+1.2 s split an English sentence at a comma and would have split most of the Spanish ones, which pause mid-sentence 9 times in five clips.
+A new sentence does not depend on the timer, because `closesPrevious` commits it as soon as speech resumes, so the timer only has to outlast pauses inside a sentence: 2.0 s.
+
+Five clips per language, 12 s trailing silence, speech end -> sentence committed:
+
+| | captions / reference sentences | split mid-sentence | p50 | mean | max |
+|---|---|---|---|---|---|
+| en before | 16 / 17 | 0 | 1,108 ms | 2,990 ms | 8,940 ms |
+| en after | 17 / 17 | 0 | 1,360 ms | 1,423 ms | 3,861 ms |
+| es before | 20 / 21 | 1 | 1,944 ms | 2,049 ms | 8,680 ms |
+| es after | 21 / 21 | 1 | 1,962 ms | 1,831 ms | 3,690 ms |
+
+"Before" under-reports pooled sentences (the tracker fix above), so the real gain is larger than the means show.
+The remaining split and the caption counts that differ per clip are the same in both runs; they come from the recogniser.
+The last sentence before a pause now takes the endpoint (about 1 s) plus 2 s, against 7.5-8.9 s.

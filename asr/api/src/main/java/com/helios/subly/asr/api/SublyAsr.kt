@@ -36,6 +36,18 @@ interface SublyAsr {
     val capitalisesOnlySentenceStarts: Boolean get() = false
 
     /**
+     * Whether speech that resumes after a final shows up as an
+     * [AsrResult.Partial] within a fraction of a second. True for streaming
+     * recognisers, which emit a partial on the first decoded token. The
+     * session waits for more speech before ending text a final left open, and
+     * a partial cancels that wait, so for these engines a short wait is
+     * enough to tell that the speaker stopped. Engines that only report
+     * speech once a segment is decoded leave this `false` and get a wait
+     * sized to their gaps between finals.
+     */
+    val resumesWithPartials: Boolean get() = false
+
+    /**
      * Transcribes a stream of raw audio frames into ASR results.
      *
      * ### Contract
