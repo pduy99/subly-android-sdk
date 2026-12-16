@@ -461,7 +461,7 @@ class SublySession internal constructor(
             // clauses it already translated; otherwise they are translated here.
             suspend fun emitFinal(sentence: String, kind: String) {
                 for (part in cjkSplitter.split(sentence)) {
-                    voiceLatency.onAsrFinal(part)
+                    voiceLatency.onAsrFinal(part, fromPool = kind == "closed" || kind == "flush")
                     if (stage != null) {
                         BenchLog.transcript("final_source kind=$kind src=\"$part\"")
                         stage.onFinal(part)
@@ -562,6 +562,8 @@ class SublySession internal constructor(
                                 if (isDuplicateFinal(sentence)) continue
                                 emitFinal(sentence, kind = "final")
                             }
+
+                            voiceLatency.onRecogniserFinal()
 
                             // Idle flush: if no further ASR final arrives to
                             // complete the pooled remainder, it's the best

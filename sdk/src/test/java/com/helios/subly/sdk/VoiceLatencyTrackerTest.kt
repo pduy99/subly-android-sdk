@@ -89,4 +89,18 @@ class VoiceLatencyTrackerTest {
         assertEquals("2000", field(line, "end_to_caption_ms"))
         assertTrue(tracker.summary()!!.startsWith("latency_summary sentences=1"))
     }
+
+    @Test
+    fun `a sentence held back from an earlier final is timed from that final's voice`() {
+        at(0) { tracker.onFrame(frame(voiced = true)) }
+        at(2_000) { tracker.onFrame(frame(voiced = true)) } // pooled sentence ends
+        at(2_900) { tracker.onRecogniserFinal() } // its final, held back
+        at(4_000) { tracker.onFrame(frame(voiced = true)) } // next utterance
+        at(4_300) { tracker.onAsrFinal("Held back.", fromPool = true) }
+        at(4_400) { tracker.onCaption(final("Held back.", "Giữ lại.")) }
+
+        val line = lines.single()
+        assertEquals("2.00", field(line, "voice_end_s"))
+        assertEquals("2300", field(line, "end_to_asr_final_ms"))
+    }
 }
