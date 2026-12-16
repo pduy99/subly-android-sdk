@@ -17,7 +17,7 @@ import org.junit.Test
 
 class SherpaAutoTranscriberTest {
 
-    private class FakeAsr : SublyAsr {
+    private class FakeAsr(override val resumesWithPartials: Boolean = false) : SublyAsr {
         val prepared = mutableListOf<String>()
         var releases = 0
         override fun transcribe(frames: Flow<AudioFrame>): Flow<AsrResult> = emptyFlow()
@@ -72,5 +72,15 @@ class SherpaAutoTranscriberTest {
     fun `an unsupported language is an error, not a crash`() = runBlocking {
         val asr = SherpaAutoTranscriber(FakeAsr(), FakeAsr())
         assertTrue(asr.prepareModel(LanguageConfig("fr", "en")).last() is ModelPrepState.Error)
+    }
+
+    @Test
+    fun `reports partials on resumed speech only for the streaming mode`() = runBlocking {
+        val asr = SherpaAutoTranscriber(FakeAsr(resumesWithPartials = true), FakeAsr())
+
+        asr.prepareModel(LanguageConfig("en", "vi")).last()
+        assertTrue(asr.resumesWithPartials)
+        asr.prepareModel(LanguageConfig("vi", "en")).last()
+        assertTrue(!asr.resumesWithPartials)
     }
 }

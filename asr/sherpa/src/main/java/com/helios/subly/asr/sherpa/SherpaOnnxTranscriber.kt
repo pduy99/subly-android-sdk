@@ -63,6 +63,9 @@ class SherpaOnnxTranscriber internal constructor(
 
     override val capitalisesOnlySentenceStarts: Boolean get() = model.punctuates
 
+    /** Every decoded token reaches the session as a partial, ~200 ms apart. */
+    override val resumesWithPartials: Boolean = true
+
     /** Lazily-initialized recognizer/stream pair. Cleared on [release]. */
     private val handleRef = AtomicReference<SherpaOnnxBackend.Handle?>(null)
 
@@ -111,6 +114,11 @@ class SherpaOnnxTranscriber internal constructor(
         // accident, because a hard elapsed-time endpoint cut every utterance
         // short; that rule is gone (it severed words), so flush deliberately.
         var pendingText = ""
+        // The utterance opened with a terminator, which the punctuating
+        // models write for the sentence before it. Stripped from the text, so
+        // kept here for the session: it is the earliest sign that the text
+        // pooled from the previous final was a whole sentence.
+        var closesPrevious = false
 
         return frames
             .transform { frame ->
@@ -135,6 +143,9 @@ class SherpaOnnxTranscriber internal constructor(
                 }
 
                 if (result == null) return@transform
+                if (model.punctuates && !closesPrevious) {
+                    closesPrevious = result.text.trimStart().firstOrNull()?.let { it in SENTENCE_TERMINATORS } == true
+                }
                 // The model's token vocabulary is upper-case, so every
                 // hypothesis arrives shouting. Normalise here, before partial
                 // debounce and endpoint emission, so partials and finals stay
@@ -159,7 +170,7 @@ class SherpaOnnxTranscriber internal constructor(
                         // cut mid-sentence by a pause: let the session join
                         // it with what follows instead of ending it here.
                         val ended = !model.punctuates || text.trimEnd().last() in SENTENCE_TERMINATORS
-                        emit(AsrResult.Final(punctuate(text), endsSentence = ended))
+                        emit(AsrResult.Final(punctuate(text), endsSentence = ended, closesPrevious = closesPrevious))
                         // The next caption opens a sentence only if this one
                         // closed one. This engine emits no terminators, so in
                         // practice that is false — but it stays correct if a
@@ -170,6 +181,7 @@ class SherpaOnnxTranscriber internal constructor(
                     lastEmittedText = ""
                     lastPartialEmitMs = 0L
                     utteranceStartMs = -1L
+                    closesPrevious = false
                     return@transform
                 }
 
@@ -187,7 +199,7 @@ class SherpaOnnxTranscriber internal constructor(
                     // Punctuated so the session can settle the sentences
                     // already closed inside a long run (and translate them
                     // once) instead of retranslating the whole run.
-                    emit(AsrResult.Partial(punctuatePartial(text)))
+                    emit(AsrResult.Partial(punctuatePartial(text), closesPrevious = closesPrevious))
                 }
             }
             .onCompletion { cause ->
@@ -216,7 +228,7 @@ class SherpaOnnxTranscriber internal constructor(
                 }
                 if (cause == null && pendingText.isNotEmpty()) {
                     Log.d(TAG, "Flushed tail packet (length=${pendingText.length})")
-                    emit(AsrResult.Final(punctuate(pendingText)))
+                    emit(AsrResult.Final(punctuate(pendingText), closesPrevious = closesPrevious))
                     pendingText = ""
                 }
             }

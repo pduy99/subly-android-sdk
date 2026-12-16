@@ -58,6 +58,9 @@ class SherpaAutoTranscriber internal constructor(
     override val capitalisesOnlySentenceStarts: Boolean
         get() = active?.capitalisesOnlySentenceStarts ?: false
 
+    override val resumesWithPartials: Boolean
+        get() = active?.resumesWithPartials ?: false
+
     override val accelerationReport: AccelerationReport?
         get() = (active as? AccelerationAware)?.accelerationReport
 

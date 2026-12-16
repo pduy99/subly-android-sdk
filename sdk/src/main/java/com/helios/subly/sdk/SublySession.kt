@@ -425,7 +425,12 @@ class SublySession internal constructor(
         val voiceLatency = VoiceLatencyTracker(log = BenchLog::metric)
 
         channelFlow {
+            val pipeline: CoroutineScope = this
             var flushJob: Job? = null
+            // When the last final left text pooled, until the next partial:
+            // for the asr_resume metric, which sizes the idle flush from how
+            // long resumed speech takes to show up.
+            var pooledFinalAtNanos = -1L
 
             // LLM-class translators are too slow to translate inline, on the
             // coroutine collecting ASR results: every call back-pressures the
@@ -471,6 +476,20 @@ class SublySession internal constructor(
                 }
             }
 
+            // Pooled text without a terminator turned out to be a whole
+            // sentence: the recogniser said so, or what follows it shows it.
+            suspend fun closePooled() {
+                val closed = extractorMutex.withLock {
+                    val pooled = extractor.pending()
+                    if (pooled.isNotEmpty() && pooled.last() !in SentenceExtractor.SENTENCE_TERMINATORS) {
+                        extractor.drain()
+                    } else {
+                        null
+                    }
+                }
+                if (closed != null && !isDuplicateFinal(closed)) emitFinal(terminate(closed), kind = "closed")
+            }
+
             asrEngine.transcribe(frames.onEach(voiceLatency::onFrame))
                 .collect { asrResult ->
                     when (asrResult) {
@@ -481,6 +500,18 @@ class SublySession internal constructor(
                             // hold the idle flush so cross-segment sentences
                             // aren't split.
                             flushJob?.cancel()
+                            if (pooledFinalAtNanos >= 0) {
+                                BenchLog.metric(
+                                    "asr_resume gap_ms=${(System.nanoTime() - pooledFinalAtNanos) / 1_000_000} " +
+                                        "closes=${asrResult.closesPrevious} capital=${startsNewSentence(asrResult.text)}"
+                                )
+                                pooledFinalAtNanos = -1L
+                            }
+                            // Kroko wrote the pooled sentence's full stop at
+                            // the start of this utterance. Without this the
+                            // pooled sentence waited for this utterance's
+                            // final: its whole length plus the endpoint.
+                            if (asrResult.closesPrevious) closePooled()
                             val pending = extractorMutex.withLock { extractor.pending() }
                             // Sentences the speaker has clearly finished go to
                             // translation now, not at the recogniser's final.
@@ -527,14 +558,9 @@ class SublySession internal constructor(
                             // capitalised final: it was a sentence after all,
                             // whose full stop the recogniser left out ("…the
                             // Mid East War" / "You may also…").
-                            val closed = extractorMutex.withLock {
-                                val pooled = extractor.pending()
-                                if (pooled.isNotEmpty() &&
-                                    pooled.last() !in SentenceExtractor.SENTENCE_TERMINATORS &&
-                                    asrEngine.capitalisesOnlySentenceStarts && startsNewSentence(spaced)
-                                ) extractor.drain() else null
-                            }
-                            if (closed != null && !isDuplicateFinal(closed)) emitFinal(terminate(closed), kind = "closed")
+                            if (asrResult.closesPrevious ||
+                                asrEngine.capitalisesOnlySentenceStarts && startsNewSentence(spaced)
+                            ) closePooled()
 
                             val sentences = extractorMutex.withLock {
                                 val startsSentence = extractor.pending().let {
@@ -582,20 +608,44 @@ class SublySession internal constructor(
                             // punctuation, was what kept whisper at 1.76
                             // captions per reference sentence while the
                             // streaming engines sat at 1.00.
-                            val idleMs =
-                                if (asrResult.endsSentence) IDLE_FLUSH_MS
-                                else CONTINUATION_FLUSH_MS
-                            if (extractorMutex.withLock { !extractor.isEmpty }) {
+                            //
+                            // Streaming recognisers need neither: a partial
+                            // cancels this timer the moment speech resumes,
+                            // so a timer that fires means the speaker has
+                            // stopped. Kroko leaves the full stop out of most
+                            // finals (it writes it at the start of the next
+                            // utterance), so on English and Spanish the 7 s
+                            // wait held back the last sentence before every
+                            // pause: 7.7-8.9 s from speech end to caption on
+                            // the S10.
+                            val idleMs = when {
+                                asrEngine.resumesWithPartials -> STREAMING_IDLE_FLUSH_MS
+                                asrResult.endsSentence -> IDLE_FLUSH_MS
+                                else -> CONTINUATION_FLUSH_MS
+                            }
+                            val pooled = extractorMutex.withLock { !extractor.isEmpty }
+                            pooledFinalAtNanos = if (pooled) System.nanoTime() else -1L
+                            BenchLog.metric(
+                                "asr_final pooled=$pooled ends=${asrResult.endsSentence} closes=${asrResult.closesPrevious}"
+                            )
+                            if (pooled) {
                                 flushJob = launch {
                                     delay(idleMs)
-                                    val remainder = extractorMutex.withLock { extractor.drain() }
-                                    if (remainder.isNotEmpty() && !isDuplicateFinal(remainder)) {
-                                        BenchLog.metric("sentence_flush len=${remainder.length}")
-                                        // Nothing more is coming for this
-                                        // sentence, so it does end here —
-                                        // terminate it rather than shipping a
-                                        // caption that trails off unpunctuated.
-                                        emitFinal(terminate(remainder), kind = "flush")
+                                    // Resumed speech cancels flushJob, and must
+                                    // not cancel an emission already under way:
+                                    // the text is out of the pool by then, so
+                                    // the caption would be lost (seen on the S10
+                                    // when a partial landed 63 ms after a flush).
+                                    pipeline.launch {
+                                        val remainder = extractorMutex.withLock { extractor.drain() }
+                                        if (remainder.isNotEmpty() && !isDuplicateFinal(remainder)) {
+                                            BenchLog.metric("sentence_flush len=${remainder.length}")
+                                            // Nothing more is coming for this
+                                            // sentence, so it does end here —
+                                            // terminate it rather than shipping a
+                                            // caption that trails off unpunctuated.
+                                            emitFinal(terminate(remainder), kind = "flush")
+                                        }
                                     }
                                 }
                             }
@@ -918,6 +968,19 @@ class SublySession internal constructor(
          * split sentence; waiting for the rare one just strands text.
          */
         const val CONTINUATION_FLUSH_MS = 7_000L
+
+        /**
+         * Idle timeout for engines that report resumed speech as a partial
+         * ([SublyAsr.resumesWithPartials]). On the S10 (Kroko, FLEURS en),
+         * speech that went on after a final showed up 1.18-1.34 s later
+         * whether the pause was inside a sentence or between two, so no
+         * timeout near that range can tell them apart: 1.2 s split a sentence
+         * at a comma. A new sentence does not need the timer, because Kroko
+         * opens it with the previous one's full stop
+         * ([AsrResult.Partial.closesPrevious]); this only has to outlast pauses
+         * inside a sentence, and decides when a speaker who stopped is done.
+         */
+        const val STREAMING_IDLE_FLUSH_MS = 2_000L
 
         /** Regexes/threshold for normalized near-duplicate final detection. */
         val NON_ALNUM = Regex("[^\\p{L}\\p{N}]+")
