@@ -103,4 +103,56 @@ class VoiceLatencyTrackerTest {
         assertEquals("2.00", field(line, "voice_end_s"))
         assertEquals("2300", field(line, "end_to_asr_final_ms"))
     }
+
+    @Test
+    fun `a translation that only grows erases nothing`() {
+        tracker.onCaption(partial("the man", "l'homme"))
+        tracker.onCaption(partial("the man who", "")) // not translated yet: the old text stays up
+        tracker.onCaption(partial("the man who lives", "L'homme, qui habite"))
+        tracker.onAsrFinal("The man who lives here.")
+        tracker.onCaption(final("The man who lives here.", "L'homme qui habite ici."))
+
+        assertEquals("0", field(lines.single(), "erased"))
+        assertEquals("4", field(lines.single(), "dst_words"))
+        assertTrue(tracker.summary()!!.endsWith("erasure=0.00"))
+    }
+
+    @Test
+    fun `a changed word takes back everything after it`() {
+        tracker.onCaption(partial("I saw the bank", "tôi thấy ngân hàng"))
+        // "ngân hàng" (2 words) becomes "bờ sông".
+        tracker.onCaption(partial("I saw the bank of the river", "tôi thấy bờ sông"))
+        // "thấy bờ sông" (3 words) goes, although two of them come back.
+        tracker.onAsrFinal("I saw the bank of the river.")
+        tracker.onCaption(final("I saw the bank of the river.", "Tôi đã thấy bờ sông."))
+
+        assertEquals("5", field(lines.single(), "erased"))
+        assertEquals("5", field(lines.single(), "dst_words"))
+        assertTrue(tracker.summary()!!.endsWith("erasure=1.00"))
+    }
+
+    @Test
+    fun `a restarted translation counts even when it ends the same`() {
+        tracker.onCaption(partial("我是你女儿", "我是你的女儿"))
+        tracker.onAsrFinal("我是你女儿。")
+        // The committed sentence streams its final from the first character.
+        tracker.onCaption(partial("我是你女儿。", "我"))
+        tracker.onCaption(partial("我是你女儿。", "我是你的"))
+        tracker.onCaption(final("我是你女儿。", "我是你的女儿。"))
+
+        assertEquals("5", field(lines.single(), "erased"))
+        assertEquals("6", field(lines.single(), "dst_words"))
+    }
+
+    @Test
+    fun `sentences merged into one caption are compared with both on screen`() {
+        tracker.onCaption(partial("First part", "Phần một"))
+        tracker.onAsrFinal("First part.")
+        tracker.onCaption(partial("Second part", "Phần hai"))
+        tracker.onAsrFinal("Second part.")
+        tracker.onCaption(final("First part. Second part.", "Phần một. Phần hai."))
+
+        assertEquals("0", field(lines.single(), "erased"))
+        assertEquals("4", field(lines.single(), "dst_words"))
+    }
 }

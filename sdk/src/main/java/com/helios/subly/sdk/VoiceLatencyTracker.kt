@@ -2,6 +2,7 @@ package com.helios.subly.sdk
 
 import com.helios.subly.core.model.AudioFrame
 import com.helios.subly.core.model.Caption
+import com.helios.subly.sdk.streaming.WaitKBuffer
 import java.util.Locale
 import kotlin.math.sqrt
 
@@ -16,6 +17,11 @@ import kotlin.math.sqrt
  * `sentence_latency` line per final caption goes to [log]; [summary] gives
  * percentiles over the run. All times are wall clock (frames are timed when
  * they reach the session), relative to the first frame.
+ *
+ * It also counts how much of each translation was taken back while it was on
+ * screen: `erased` words, against the `dst_words` of the final. Their ratio is
+ * the "erasure" Google used to steady live translation (Arivazhagan and
+ * Cherry, 2021), who aimed for less than 0.2 words per final word.
  *
  * Voice is detected by frame RMS, which is enough to find where speech starts
  * and stops in captured media; it is not a speech detector.
@@ -46,11 +52,43 @@ internal class VoiceLatencyTracker(
 
     private var index = 0
     private val samples = mutableMapOf<String, MutableList<Long>>()
+    private var totalErased = 0
+    private var totalWords = 0
 
-    private class Open {
+    /**
+     * The translation on screen for one sentence, and how many of its words
+     * have been taken back so far. A word is taken back when it, or any word
+     * before it, changes or disappears: the reader has to find their place
+     * again from there.
+     */
+    private inner class Shown {
+        var words = emptyList<String>()
+            private set
+        var erased = 0
+            private set
+
+        fun show(translation: String) {
+            val next = words(translation)
+            var kept = 0
+            while (kept < words.size && kept < next.size && words[kept] == next[kept]) kept++
+            erased += words.size - kept
+            words = next
+        }
+
+        /** Takes over a following sentence that was merged into this one. */
+        fun absorb(next: Shown) {
+            words = words + next.words
+            erased += next.erased
+            next.words = emptyList()
+            next.erased = 0
+        }
+    }
+
+    private inner class Open {
         var onsetNanos = -1L
         var firstTextNanos = -1L
         var firstTranslationNanos = -1L
+        val shown = Shown()
     }
 
     private class Sentence(
@@ -60,6 +98,7 @@ internal class VoiceLatencyTracker(
         val asrFinalNanos: Long,
         val firstTextNanos: Long,
         val firstTranslationNanos: Long,
+        val shown: Shown,
     )
 
     @Synchronized
@@ -91,6 +130,7 @@ internal class VoiceLatencyTracker(
             asrFinalNanos = now,
             firstTextNanos = open.firstTextNanos,
             firstTranslationNanos = open.firstTranslationNanos,
+            shown = open.shown,
         )
         open = Open()
     }
@@ -100,16 +140,25 @@ internal class VoiceLatencyTracker(
         val now = nanoTime()
         if (!caption.isFinal) {
             if (caption.originalText.isBlank()) return
+            // A finals-only path fills a partial's translation with its
+            // source text; that is not a translation.
+            val translated = caption.translatedText.isNotBlank() && caption.translatedText != caption.originalText
             // A sentence already committed can still be streaming its
             // translation while the next one is spoken; that caption belongs
             // to the committed sentence, not the open one.
             val source = normalise(caption.originalText)
-            if (source.isNotEmpty() && pending.any { it.text.contains(source) || source.contains(it.text) }) return
+            val committed = if (source.isEmpty()) emptyList() else {
+                pending.filter { it.text.contains(source) || source.contains(it.text) }
+            }
+            if (committed.isNotEmpty()) {
+                if (translated) shownFor(committed).show(caption.translatedText)
+                return
+            }
             if (open.firstTextNanos < 0) open.firstTextNanos = now
-            // A finals-only path fills a partial's translation with its
-            // source text; that is not a translation.
-            val translated = caption.translatedText.isNotBlank() && caption.translatedText != caption.originalText
-            if (translated && open.firstTranslationNanos < 0) open.firstTranslationNanos = now
+            if (translated) {
+                if (open.firstTranslationNanos < 0) open.firstTranslationNanos = now
+                open.shown.show(caption.translatedText)
+            }
             return
         }
 
@@ -126,6 +175,10 @@ internal class VoiceLatencyTracker(
         val first = matched.first()
         val last = matched.last()
         index++
+        val shown = shownFor(matched)
+        shown.show(caption.translatedText)
+        totalErased += shown.erased
+        totalWords += shown.words.size
 
         fun since(from: Long, to: Long) = if (from < 0 || to < 0) null else (to - from) / 1_000_000
         val values = linkedMapOf(
@@ -142,8 +195,16 @@ internal class VoiceLatencyTracker(
             "sentence_latency n=$index voice_onset_s=${seconds(first.onsetNanos)} " +
                 "voice_end_s=${seconds(last.endNanos)} caption_s=${seconds(now)} " +
                 values.entries.joinToString(" ") { (k, v) -> "$k=${v ?: "na"}" } +
-                " merged=${matched.size} src_len=${caption.originalText.length}"
+                " merged=${matched.size} src_len=${caption.originalText.length}" +
+                " erased=${shown.erased} dst_words=${shown.words.size}"
         )
+    }
+
+    /** What is on screen for sentences translated as one, folded into the first. */
+    private fun shownFor(sentences: List<Sentence>): Shown {
+        val first = sentences.first().shown
+        sentences.drop(1).forEach { first.absorb(it.shown) }
+        return first
     }
 
     /** One line of p50/p90/max per measure, for the end of a run. */
@@ -154,7 +215,7 @@ internal class VoiceLatencyTracker(
             val sorted = values.sorted()
             fun pct(p: Double) = sorted[((sorted.size - 1) * p).toInt()]
             "$name=p50:${pct(0.5)},p90:${pct(0.9)},max:${sorted.last()}"
-        }
+        } + if (totalWords > 0) String.format(Locale.US, " erasure=%.2f", totalErased.toDouble() / totalWords) else ""
     }
 
     private fun seconds(nanos: Long): String =
@@ -162,6 +223,13 @@ internal class VoiceLatencyTracker(
 
     private fun normalise(text: String): String =
         text.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+
+    /**
+     * Words, or characters in a script without spaces. Case and punctuation
+     * are left out: a comma that comes and goes does not lose the reader.
+     */
+    private fun words(text: String): List<String> =
+        WaitKBuffer.tokenize(text).map(::normalise).filter { it.isNotEmpty() }
 
     private fun rms(pcm: ShortArray): Double {
         if (pcm.isEmpty()) return 0.0

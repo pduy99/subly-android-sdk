@@ -14,6 +14,10 @@ Columns (ms):
   asr    speech stops  -> recogniser commits the sentence
   xlate  commit        -> final translation published
   e2e    speech stops  -> final translation published
+
+`erased` is how many translated words were taken back while on screen, against
+`words` in the final translation. The last line is their ratio over the run: how
+much the captions rewrite themselves. Lower is steadier; 0 only ever adds words.
 """
 import re
 import sys
@@ -43,16 +47,22 @@ def main():
     if not rows:
         sys.exit("no sentence_latency lines (is the SDK build current?)")
 
-    print(f"{'n':>3} {'onset_s':>8} {'end_s':>7} " + " ".join(f"{c:>6}" for c, _ in COLUMNS) + "  merged len")
+    print(f"{'n':>3} {'onset_s':>8} {'end_s':>7} " + " ".join(f"{c:>6}" for c, _ in COLUMNS) + "  merged  len erased words")
     for r in rows:
         print(f"{r['n']:>3} {r['voice_onset_s']:>8} {r['voice_end_s']:>7} "
               + " ".join(f"{r.get(k, 'na'):>6}" for _, k in COLUMNS)
-              + f"  {r.get('merged', ''):>6} {r.get('src_len', '')}")
+              + f"  {r.get('merged', ''):>6} {r.get('src_len', ''):>4}"
+              + f" {r.get('erased', 'na'):>6} {r.get('dst_words', 'na'):>5}")
     print()
     for c, k in COLUMNS:
         vals = [int(r[k]) for r in rows if r.get(k, "na").lstrip("-").isdigit()]
         if vals:
             print(f"{c:>6}: p50 {pct(vals, .5):>6}  p90 {pct(vals, .9):>6}  max {max(vals):>6}  (n={len(vals)})")
+    counted = [r for r in rows if "erased" in r]
+    words = sum(int(r["dst_words"]) for r in counted)
+    if words:
+        erased = sum(int(r["erased"]) for r in counted)
+        print(f"erasure: {erased / words:.2f} words taken back per final word ({erased} / {words})")
 
 
 if __name__ == "__main__":
