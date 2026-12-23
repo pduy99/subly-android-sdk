@@ -124,11 +124,20 @@ Every one of those generations streamed to the screen from its first word, so th
 Now a generation replaces the translation on screen only once it is at least as long, or finished (`StreamingTranslationStage.show`).
 The first translation of a sentence still streams from its first word, and finals are published as early as before.
 
-This removes the restarts, not the rewording: a longer hypothesis can still be translated in other words.
+`StreamingLatencyBenchmarkTest` on `zh_dialogue_01`, zh -> vi, Gemma 4 E2B, drafts off, three runs each, alternating.
+Run on an Android 14 emulator (12 GB, Apple M4 Max), because no test phone was connected: the before/after difference counts here, the times do not represent a phone.
+
+| | erasure, per run | speech starts -> first translation p50 | speech stops -> caption p50 |
+|---|---|---|---|
+| before | 2.76, 2.76, 2.76 | 1,514-1,523 ms | 680-729 ms |
+| after | 1.84, 1.99, 1.70 | 1,505-1,513 ms | 665-762 ms |
+
+A third less is taken back, at no cost in delay.
+What is left is rewording, not restarts: a longer hypothesis is translated in other words.
 
 ## Not yet measured
 
-- Steady captions: `erasure` before and after on the S24, on `zh_dialogue_01`. The commit that adds the count, just before the change, is the baseline.
+- Steady captions on the S24. A phone translates more slowly than the emulator, so it previews a sentence fewer times and `erasure` will differ.
 - Gemma 4 E2B on 8 GB phones. Google's card gives about 0.7 GB of GPU memory, so it may replace ML Kit on the Galaxy S10, whose ML Kit downloads share the hang above. The S10 was not connected for this work.
 
 ## LiteRT-LM 0.18 and multi-token prediction
