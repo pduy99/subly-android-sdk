@@ -133,7 +133,42 @@ Run on an Android 14 emulator (12 GB, Apple M4 Max), because no test phone was c
 | after | 1.84, 1.99, 1.70 | 1,505-1,513 ms | 665-762 ms |
 
 A third less is taken back, at no cost in delay.
-What is left is rewording, not restarts: a longer hypothesis is translated in other words.
+What is left is mostly rewording: a longer hypothesis is translated in other words.
+
+### Only words two previews agree on
+
+To choose a rule, every raw generation of one run was recorded (`zh_dialogue_01`, `fleurs_en_02`, `fleurs_es_01`, `fleurs_ja_02`, all to vi; 25 captions), and the candidates were replayed over the recording:
+
+| rule for a preview | erasure | first translation later, p50 / p90 | words settle later, mean |
+|---|---|---|---|
+| shown once at least as long (above) | 1.33 | - | - |
+| the same, whole words only | 1.23 | 36 / 74 ms | 0 ms |
+| without its last 3 words | 0.82 | 110 / 1,407 ms | 209 ms |
+| without its last 5 words | 0.64 | 142 / 1,598 ms | 390 ms |
+| only words the previous preview also had, nothing from the first | 0.07 | 1,345 / 3,758 ms | 583 ms |
+| **the same, but the first preview and the final are shown as they stream** | **0.23** | **36 / 74 ms** | **428 ms** |
+
+The last one is what `StreamingTranslationStage.showStreaming` does.
+Hiding the last words helps little because Gemma rewords the middle of a sentence, not only its end.
+Hiding the first preview as well is steadier still, but the reader waits over a second longer for anything to read.
+
+A finished preview may replace a longer text when two previews in a row contradict it, so a caption cannot stay wrong because it happens to be long.
+
+Measured with the same four clips on the same emulator, three runs each, alternating:
+
+| | erasure, per run | speech starts -> first translation p50 | speech stops -> caption p50 |
+|---|---|---|---|
+| shown once at least as long | 1.27, 1.21, 1.19 | 1,795-1,820 ms | 771-809 ms |
+| two previews agree | 0.23, 0.24, 0.22 | 1,828-1,848 ms | 772-804 ms |
+
+Five times less is taken back, close to the 0.2 Google aims for.
+The price is that a new word appears about one preview later than it could.
+
+### Two live sentences
+
+A sentence is still waiting for its final translation when the next one starts.
+Captions carried no sentence, so a UI that replaced "the partial" lost the first sentence until its final arrived.
+`Caption.sentenceId` tells them apart.
 
 ## Not yet measured
 
