@@ -9,9 +9,12 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 
 /**
  * What the translation stage shows for the sentence being spoken.
@@ -97,7 +100,7 @@ data class StageMetric(val kind: Kind, val ms: Long, val sourceChars: Int) {
  * as the live translation, so a long sentence is translated while it is
  * spoken rather than only after it ends. A preview is throwaway: it is
  * cancelled the moment committed work arrives, and the sentence's final
- * translation replaces it.
+ * translation replaces it. Neither restarts the text on screen: see [show].
  */
 class StreamingTranslationStage(
     private val translator: IncrementalTranslator,
@@ -142,11 +145,8 @@ class StreamingTranslationStage(
      */
     private var liveSentenceId = 0L
 
-    /** Sentence the worker is on, and its translation so far. */
-    @Volatile
+    /** Sentence the worker is on, and its translation so far. Worker only. */
     private var workerSentenceId = 0L
-
-    @Volatile
     private var workerTranslation = ""
 
     private var segment: TranslationSegment? = null
@@ -159,11 +159,9 @@ class StreamingTranslationStage(
     private var previewedSource = ""
     private var previewedSentenceId = -1L
 
-    /** The current sentence's preview translation; empty when stale or none. */
-    @Volatile
-    private var previewTranslation = ""
-    @Volatile
-    private var previewTranslationSentenceId = -1L
+    /** The live translation last put on screen, and its sentence. */
+    private var shownTranslation = ""
+    private var shownSentenceId = -1L
 
     /** A piece of the worker's sentence failed, so its segment is incomplete. */
     private var pieceFailed = false
@@ -180,11 +178,7 @@ class StreamingTranslationStage(
      * the worker is still busy with an earlier sentence.
      */
     fun translationForCurrentSentence(): String = synchronized(lock) {
-        when {
-            workerSentenceId == inputSentenceId && workerTranslation.isNotEmpty() -> workerTranslation
-            previewTranslationSentenceId == inputSentenceId -> previewTranslation
-            else -> ""
-        }
+        if (shownSentenceId == inputSentenceId) shownTranslation else ""
     }
 
     /** Feeds the latest hypothesis of the sentence being spoken. Never blocks. */
@@ -362,22 +356,13 @@ class StreamingTranslationStage(
             try {
                 translator.openSegment().use { seg ->
                     var first = true
-                    seg.append(preview.source).collect { text ->
+                    val texts = seg.append(preview.source).onEach {
                         if (first) {
                             first = false
                             onMetric(StageMetric(StageMetric.Kind.PREVIEW_TTFT, elapsedMs(startedAt), preview.source.length))
                         }
-                        val current = synchronized(lock) {
-                            if (preview.sentenceId == inputSentenceId) {
-                                previewTranslation = text
-                                previewTranslationSentenceId = preview.sentenceId
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        if (current) publish(TranslationState.Partial(preview.source, text, stableLength = 0))
                     }
+                    showStreaming(preview.sentenceId, preview.source, stableLength = 0, texts)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -458,10 +443,8 @@ class StreamingTranslationStage(
             segment?.close()
             segment = null
             pieceFailed = false
-            synchronized(lock) {
-                workerSentenceId = final.sentenceId + 1
-                workerTranslation = ""
-            }
+            workerSentenceId = final.sentenceId + 1
+            workerTranslation = ""
         }
     }
 
@@ -470,10 +453,8 @@ class StreamingTranslationStage(
         segment?.close()
         segment = null
         pieceFailed = false
-        synchronized(lock) {
-            workerSentenceId = sentenceId
-            workerTranslation = ""
-        }
+        workerSentenceId = sentenceId
+        workerTranslation = ""
     }
 
     private suspend fun appendStreaming(
@@ -486,24 +467,64 @@ class StreamingTranslationStage(
         val seg = segment ?: translator.openSegment().also { segment = it }
         val settled = seg.translation
         var firstToken = true
-        seg.append(delta).collect { pieceSoFar ->
+        val texts = seg.append(delta).map { pieceSoFar ->
             if (firstToken) {
                 firstToken = false
                 onMetric(StageMetric(StageMetric.Kind.TTFT, elapsedMs(startedAt), delta.length))
                 onFirstToken()
             }
-            val text = join(settled, pieceSoFar)
-            synchronized(lock) { workerTranslation = text }
-            // Live partials only while no later sentence has started. A worker
-            // that is behind stays quiet until that sentence's final, rather
-            // than pulling the live caption back to an older sentence; a
-            // sentence still on screen streams its final translation.
-            if (sentenceId >= synchronized(lock) { liveSentenceId }) {
-                publish(TranslationState.Partial(source, text, stableLength = settled.length))
-            }
+            join(settled, pieceSoFar).also { workerTranslation = it }
         }
-        synchronized(lock) { workerTranslation = seg.translation }
+        showStreaming(sentenceId, source, stableLength = settled.length, texts)
+        workerTranslation = seg.translation
         onMetric(StageMetric(StageMetric.Kind.PIECE, elapsedMs(startedAt), delta.length))
+    }
+
+    /**
+     * Shows one generation, [texts], as it streams.
+     *
+     * Only while no later sentence has started. A worker that is behind stays
+     * quiet until that sentence's final, rather than pulling the live caption
+     * back to an older sentence; a sentence still on screen streams its final
+     * translation.
+     */
+    private suspend fun showStreaming(sentenceId: Long, source: String, stableLength: Int, texts: Flow<String>) {
+        var held: String? = null
+        texts.collect { text ->
+            held = text.takeUnless { show(sentenceId, source, text, stableLength, complete = false) }
+        }
+        held?.let { show(sentenceId, source, it, stableLength, complete = true) }
+    }
+
+    /**
+     * Puts [text] on screen as the live translation of [sentenceId], unless
+     * that would restart it.
+     *
+     * A sentence is translated several times over: a preview each time it
+     * grows, then the final. Each generation begins again at its first word,
+     * so showing it as it streams would cut the caption down to one word and
+     * regrow it under the reader, for every word or so that is spoken. Until
+     * it is [complete], a generation therefore replaces the one on screen
+     * only once it is at least as long.
+     *
+     * @return false when what is on screen was left as it is.
+     */
+    private suspend fun show(
+        sentenceId: Long,
+        source: String,
+        text: String,
+        stableLength: Int,
+        complete: Boolean,
+    ): Boolean {
+        synchronized(lock) {
+            if (sentenceId < liveSentenceId) return false
+            val onScreen = if (shownSentenceId == sentenceId) shownTranslation else ""
+            if (!complete && text.length < onScreen.length) return false
+            shownTranslation = text
+            shownSentenceId = sentenceId
+        }
+        publish(TranslationState.Partial(source, text, stableLength))
+        return true
     }
 
     private suspend fun publish(state: TranslationState) {

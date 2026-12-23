@@ -70,7 +70,8 @@ Full numbers and reasoning are in `docs/five-language-asr.md`.
 
 - `EarlyCommitter` commits a sentence from the partial hypothesis once it is complete, followed by speech, and unchanged for three partials. Fast dialogue rarely pauses, so waiting for the recogniser's final delayed lines by up to 10 s.
 - `StreamingTranslationStage` with `livePreview` (default on) translates the sentence being spoken whenever the translator is idle, and cancels the preview the moment committed work arrives.
-- `VoiceLatencyTracker` logs `sentence_latency` per caption to `SublyBench`: speech start -> first text / first translation, speech end -> commit -> caption. Read it with `benchmark/tools/voice_latency_report.py`.
+  - A new generation never restarts the text on screen: it takes over once it is at least as long as what is shown, or finished.
+- `VoiceLatencyTracker` logs `sentence_latency` per caption to `SublyBench`: speech start -> first text / first translation, speech end -> commit -> caption, and how many translated words were taken back on screen (`erased`). Read it with `benchmark/tools/voice_latency_report.py`.
 - `SherpaOnnxModel.punctuates` (the Kroko models): a final without a terminator was cut by a pause, so it is joined with the next one, unless the next starts with a capital (`SublyAsr.capitalisesOnlySentenceStarts`).
 - Kroko writes a sentence's full stop at the start of the next utterance; `AsrResult.closesPrevious` carries it, and the session commits the pooled sentence on the first partial. A speaker who stopped gets `STREAMING_IDLE_FLUSH_MS` (2 s) for streaming recognisers (`SublyAsr.resumesWithPartials`), not whisper's 7 s.
 - `StreamingLatencyBenchmarkTest` ends the stream 2 s after a clip, and the end-of-stream flush hides pause latency; pass `latencyTrailingSilenceMs=12000` to measure what a pause costs in the app.

@@ -18,6 +18,11 @@ It logs one `sentence_latency` line per final caption to `SublyBench`, plus a `l
 | xlate | sentence committed | final translation published |
 | e2e | speech stops | final translation published |
 
+It also counts how much of a translation is taken back while it is on screen: `erased` words, against the `words` of the final.
+A word is taken back when it, or any word before it, changes or disappears.
+The report ends with the ratio over the run, `erasure`.
+Google [brought it from 2.1 to 0.1](https://research.google/blog/stabilizing-live-speech-translation-in-google-translate/) to steady live translation in Google Translate.
+
 Voice is detected by frame RMS.
 On clean read speech (FLEURS) that finds sentence starts and ends well.
 On the real-world dialogue, background music keeps it "voiced", so there the start of a sentence reads as the moment the previous one was committed.
@@ -112,8 +117,18 @@ Release app, Galaxy S24 Ultra, Gemma 4 E2B, early commit and live preview on:
 Japanese and Vietnamese use offline recognisers, so their source text appears about 2.5 s into a sentence, against about 0.5 s for the streaming ones.
 That is the next gap to close on those two languages.
 
+## Steady captions
+
+Live preview (change 3) translates the sentence again each time it grows by about a word, and once more when it is final.
+Every one of those generations streamed to the screen from its first word, so the caption shrank to one word and regrew, over and over, while being read.
+Now a generation replaces the translation on screen only once it is at least as long, or finished (`StreamingTranslationStage.show`).
+The first translation of a sentence still streams from its first word, and finals are published as early as before.
+
+This removes the restarts, not the rewording: a longer hypothesis can still be translated in other words.
+
 ## Not yet measured
 
+- Steady captions: `erasure` before and after on the S24, on `zh_dialogue_01`. The commit that adds the count, just before the change, is the baseline.
 - Gemma 4 E2B on 8 GB phones. Google's card gives about 0.7 GB of GPU memory, so it may replace ML Kit on the Galaxy S10, whose ML Kit downloads share the hang above. The S10 was not connected for this work.
 
 ## LiteRT-LM 0.18 and multi-token prediction

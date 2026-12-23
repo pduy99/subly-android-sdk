@@ -71,9 +71,11 @@ class StreamingTranslationStageTest {
         states: MutableList<TranslationState>,
         metrics: MutableList<StageMetric> = mutableListOf(),
         drafts: Boolean = true,
+        livePreview: Boolean = false,
     ) = StreamingTranslationStage(
         translator = translator,
         policy = WaitKPolicy.forLanguage(language).copy(drafts = drafts),
+        livePreview = livePreview,
         onState = { states += it },
         onMetric = { metrics += it },
         nanoTime = { testScheduler.currentTime * 1_000_000 },
@@ -310,5 +312,89 @@ class StreamingTranslationStageTest {
 
         assertEquals(100L, metrics.first { it.kind == StageMetric.Kind.TTFT }.ms)
         assertEquals(200L, metrics.first { it.kind == StageMetric.Kind.FINAL }.ms)
+    }
+
+    private fun List<TranslationState>.partialTexts() = filterIsInstance<TranslationState.Partial>().map { it.text }
+
+    @Test
+    fun `a new preview does not restart the translation on screen`() = runTest {
+        val states = mutableListOf<TranslationState>()
+        val stage = stage(FakeTranslator(english), "en", states, drafts = false, livePreview = true)
+        val worker = launch { stage.run() }
+
+        stage.onPartial("the man who")
+        advanceUntilIdle()
+        assertEquals(listOf("le", "le homme", "le homme qui"), states.partialTexts().distinct())
+
+        states.clear()
+        stage.onPartial("the man who lives next")
+        testScheduler.advanceTimeBy(250) // the new preview has two of its five words
+        assertEquals("le homme qui", stage.translationForCurrentSentence())
+        advanceUntilIdle()
+        assertEquals(
+            listOf("le homme qui", "le homme qui habite", "le homme qui habite à côté"),
+            states.partialTexts().distinct(),
+        )
+
+        stage.finish()
+        worker.join()
+    }
+
+    @Test
+    fun `the final does not restart the preview it replaces`() = runTest {
+        val states = mutableListOf<TranslationState>()
+        val stage = stage(FakeTranslator(english), "en", states, drafts = false, livePreview = true)
+        val worker = launch { stage.run() }
+
+        stage.onPartial("the man who lives")
+        advanceUntilIdle()
+        states.clear()
+        stage.onFinal("The man who lives next door.")
+        stage.finish()
+        worker.join()
+
+        assertEquals(
+            listOf("le homme qui habite", "le homme qui habite à côté", "le homme qui habite à côté porte"),
+            states.partialTexts().distinct(),
+        )
+        assertEquals("le homme qui habite à côté porte", (states.last() as TranslationState.Finalized).text)
+    }
+
+    @Test
+    fun `a preview cut short by its final leaves the older translation up`() = runTest {
+        val states = mutableListOf<TranslationState>()
+        val stage = stage(FakeTranslator(english), "en", states, drafts = false, livePreview = true)
+        val worker = launch { stage.run() }
+
+        stage.onPartial("the man who lives")
+        advanceUntilIdle()
+        states.clear()
+        stage.onPartial("the man who lives next")
+        testScheduler.advanceTimeBy(150) // one word into the second preview
+        stage.onFinal("The man who lives next door.")
+        stage.finish()
+        worker.join()
+
+        val shortest = states.partialTexts().minOf { it.length }
+        assertEquals("the caption shrank: $states", "le homme qui habite".length, shortest)
+    }
+
+    @Test
+    fun `a finished translation replaces a longer one`() = runTest {
+        val states = mutableListOf<TranslationState>()
+        val stage = stage(FakeTranslator(english), "en", states, drafts = false, livePreview = true)
+        val worker = launch { stage.run() }
+
+        stage.onPartial("the man who lives next")
+        advanceUntilIdle()
+        states.clear()
+        // The recogniser changed its mind, and the new sentence is shorter in translation.
+        stage.onPartial("a man whose livestock needed")
+        advanceUntilIdle()
+        assertEquals(listOf("un homme"), states.partialTexts().distinct())
+        assertEquals("un homme", stage.translationForCurrentSentence())
+
+        stage.finish()
+        worker.join()
     }
 }
