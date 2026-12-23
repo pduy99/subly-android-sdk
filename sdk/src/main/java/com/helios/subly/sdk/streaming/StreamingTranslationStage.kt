@@ -100,7 +100,8 @@ data class StageMetric(val kind: Kind, val ms: Long, val sourceChars: Int) {
  * as the live translation, so a long sentence is translated while it is
  * spoken rather than only after it ends. A preview is throwaway: it is
  * cancelled the moment committed work arrives, and the sentence's final
- * translation replaces it. Neither restarts the text on screen: see [show].
+ * translation replaces it. Neither restarts the text on screen, and a preview
+ * adds only words the one before it also had: see [showStreaming].
  */
 class StreamingTranslationStage(
     private val translator: IncrementalTranslator,
@@ -162,6 +163,10 @@ class StreamingTranslationStage(
     /** The live translation last put on screen, and its sentence. */
     private var shownTranslation = ""
     private var shownSentenceId = -1L
+
+    /** The last translation generated to its end, and its sentence. Worker only. */
+    private var generatedTranslation = ""
+    private var generatedSentenceId = -1L
 
     /** A piece of the worker's sentence failed, so its segment is incomplete. */
     private var pieceFailed = false
@@ -362,7 +367,7 @@ class StreamingTranslationStage(
                             onMetric(StageMetric(StageMetric.Kind.PREVIEW_TTFT, elapsedMs(startedAt), preview.source.length))
                         }
                     }
-                    showStreaming(preview.sentenceId, preview.source, stableLength = 0, texts)
+                    showStreaming(preview.sentenceId, preview.source, settled = "", isFinal = false, texts)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -391,7 +396,7 @@ class StreamingTranslationStage(
     private suspend fun translatePiece(commit: Commit) {
         enterSentence(commit.sentenceId)
         try {
-            appendStreaming(commit.delta, commit.hypothesis, commit.sentenceId, commit.enqueuedAt)
+            appendStreaming(commit.delta, commit.hypothesis, commit.sentenceId, commit.enqueuedAt, isFinal = false)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -427,9 +432,9 @@ class StreamingTranslationStage(
                 segment?.close()
                 segment = null
                 workerTranslation = ""
-                appendStreaming(final.sentence, final.sentence, final.sentenceId, ttftStart, reportFinalTtft)
+                appendStreaming(final.sentence, final.sentence, final.sentenceId, ttftStart, isFinal = true, reportFinalTtft)
             } else if (delta is FinalDelta.Continue && delta.delta.isNotBlank()) {
-                appendStreaming(delta.delta, final.sentence, final.sentenceId, ttftStart, reportFinalTtft)
+                appendStreaming(delta.delta, final.sentence, final.sentenceId, ttftStart, isFinal = true, reportFinalTtft)
             }
             reportFinalTtft()
             val text = segment?.translation ?: workerTranslation
@@ -462,6 +467,7 @@ class StreamingTranslationStage(
         source: String,
         sentenceId: Long,
         startedAt: Long,
+        isFinal: Boolean,
         onFirstToken: () -> Unit = {},
     ) {
         val seg = segment ?: translator.openSegment().also { segment = it }
@@ -475,39 +481,68 @@ class StreamingTranslationStage(
             }
             join(settled, pieceSoFar).also { workerTranslation = it }
         }
-        showStreaming(sentenceId, source, stableLength = settled.length, texts)
+        showStreaming(sentenceId, source, settled, isFinal, texts)
         workerTranslation = seg.translation
         onMetric(StageMetric(StageMetric.Kind.PIECE, elapsedMs(startedAt), delta.length))
     }
 
     /**
-     * Shows one generation, [texts], as it streams.
+     * Shows one generation, [texts], as it streams, a whole word at a time.
+     *
+     * A sentence is translated several times over: a preview each time it
+     * grows, then the final. Each one may word it differently, so a preview
+     * shows only the words it shares with the generation before it. A word
+     * two generations agree on is rarely taken back, and it costs the reader
+     * one preview of delay. Nothing is held back from:
+     *  - the first generation of a sentence, which has nothing to agree with,
+     *    and which the reader is waiting for;
+     *  - a piece that continues [settled] text, translated only this once;
+     *  - the final, which no later generation will reword.
+     *
+     * Measured in docs/realtime-translation.md, "Steady captions".
+     */
+    private suspend fun showStreaming(
+        sentenceId: Long,
+        source: String,
+        settled: String,
+        isFinal: Boolean,
+        texts: Flow<String>,
+    ) {
+        val previous = if (isFinal || settled.isNotEmpty()) null else previousTranslation(sentenceId)
+        fun steady(text: String) = if (previous == null) text else SteadyText.agreedPrefix(text, previous)
+
+        var generated = ""
+        texts.collect { text ->
+            generated = text
+            show(sentenceId, source, steady(SteadyText.wholeWords(text)), settled.length, complete = false)
+        }
+        show(sentenceId, source, steady(generated), settled.length, complete = true)
+        generatedTranslation = generated
+        generatedSentenceId = sentenceId
+    }
+
+    /**
+     * What an earlier generation made of this sentence, or null if this is
+     * the first. One that was cut short left only what it had put on screen.
+     */
+    private fun previousTranslation(sentenceId: Long): String? = when (sentenceId) {
+        generatedSentenceId -> generatedTranslation
+        else -> synchronized(lock) { shownTranslation.takeIf { shownSentenceId == sentenceId } }
+    }
+
+    /**
+     * Puts [text] on screen as the live translation of [sentenceId], unless
+     * that would take words away from the reader for nothing.
+     *
+     * Each generation begins again at its first word, so showing it from there
+     * would cut the caption down to one word and regrow it. It therefore
+     * replaces what is on screen only once it is at least as long, or when it
+     * is [complete] and says something else.
      *
      * Only while no later sentence has started. A worker that is behind stays
      * quiet until that sentence's final, rather than pulling the live caption
      * back to an older sentence; a sentence still on screen streams its final
      * translation.
-     */
-    private suspend fun showStreaming(sentenceId: Long, source: String, stableLength: Int, texts: Flow<String>) {
-        var held: String? = null
-        texts.collect { text ->
-            held = text.takeUnless { show(sentenceId, source, text, stableLength, complete = false) }
-        }
-        held?.let { show(sentenceId, source, it, stableLength, complete = true) }
-    }
-
-    /**
-     * Puts [text] on screen as the live translation of [sentenceId], unless
-     * that would restart it.
-     *
-     * A sentence is translated several times over: a preview each time it
-     * grows, then the final. Each generation begins again at its first word,
-     * so showing it as it streams would cut the caption down to one word and
-     * regrow it under the reader, for every word or so that is spoken. Until
-     * it is [complete], a generation therefore replaces the one on screen
-     * only once it is at least as long.
-     *
-     * @return false when what is on screen was left as it is.
      */
     private suspend fun show(
         sentenceId: Long,
@@ -515,16 +550,17 @@ class StreamingTranslationStage(
         text: String,
         stableLength: Int,
         complete: Boolean,
-    ): Boolean {
+    ) {
         synchronized(lock) {
-            if (sentenceId < liveSentenceId) return false
+            if (sentenceId < liveSentenceId) return
             val onScreen = if (shownSentenceId == sentenceId) shownTranslation else ""
-            if (!complete && text.length < onScreen.length) return false
+            if (text == onScreen) return
+            val contradicts = complete && !onScreen.startsWith(text)
+            if (text.length < onScreen.length && !contradicts) return
             shownTranslation = text
             shownSentenceId = sentenceId
         }
-        publish(TranslationState.Partial(source, text, stableLength))
-        return true
+        publish(TranslationState.Partial(source, text, stableLength.coerceAtMost(text.length)))
     }
 
     private suspend fun publish(state: TranslationState) {

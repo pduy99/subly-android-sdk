@@ -202,7 +202,7 @@ class WaitKBuffer(private val policy: WaitKPolicy) {
             }
         }
 
-        private fun isUnspacedScript(ch: Char): Boolean {
+        internal fun isUnspacedScript(ch: Char): Boolean {
             val block = Character.UnicodeScript.of(ch.code)
             return block == Character.UnicodeScript.HAN ||
                 block == Character.UnicodeScript.HIRAGANA ||
