@@ -40,6 +40,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import com.helios.subly.core.model.AccelerationAware
 import com.helios.subly.core.model.AccelerationReport
 import com.helios.subly.sdk.streaming.StageMetric
@@ -115,6 +116,13 @@ class SublySession internal constructor(
         onBufferOverflow = BufferOverflow.SUSPEND,
     )
     val captions: SharedFlow<Caption> = _captions.asSharedFlow()
+
+    /**
+     * [Caption.sentenceId] of the sentence being spoken. Kept for the life of
+     * the session: [captions] replays the last caption, so a restart that
+     * counted from 0 again would hide its captions behind the old final.
+     */
+    private val currentSentenceId = AtomicLong()
 
     private var prepJob: Job? = null
     private var pipelineJob: Job? = null
@@ -442,16 +450,17 @@ class SublySession internal constructor(
                     translator = translator,
                     policy = WaitKPolicy.forLanguage(config.source).copy(drafts = translationDrafts),
                     livePreview = livePreview,
+                    firstSentenceId = currentSentenceId.get(),
                     onState = { state ->
                         _translationState.value = state
                         when (state) {
                             is TranslationState.Partial -> send(
-                                Caption(state.source, state.text, isFinal = false, mode = Caption.CaptureMode.AUDIO)
+                                audioCaption(state.source, state.text, isFinal = false, state.sentenceId)
                             )
                             is TranslationState.Finalized -> {
                                 // Content for accuracy evaluation; no-op unless VERBOSE opted in.
                                 BenchLog.transcript("translate_text kind=final src=\"${state.source}\" dst=\"${state.text}\"")
-                                send(Caption(state.source, state.text, isFinal = true, mode = Caption.CaptureMode.AUDIO))
+                                send(audioCaption(state.source, state.text, isFinal = true, state.sentenceId))
                             }
                             is TranslationState.Failed -> throw SublyError.TranslationFailed(state.error)
                             TranslationState.Idle -> Unit
@@ -469,7 +478,11 @@ class SublySession internal constructor(
                     voiceLatency.onAsrFinal(part, fromPool = kind == "closed" || kind == "flush")
                     if (stage != null) {
                         BenchLog.transcript("final_source kind=$kind src=\"$part\"")
-                        stage.onFinal(part)
+                        val id = stage.onFinal(part) ?: continue
+                        currentSentenceId.set(id + 1)
+                        // The live source may already run into the next
+                        // sentence, which is about to get a caption of its own.
+                        send(audioCaption(part, stage.translationFor(id), isFinal = false, id))
                     } else {
                         send(buildFinalCaption(part, kind))
                     }
@@ -523,15 +536,8 @@ class SublySession internal constructor(
                             if (stage != null) {
                                 val hypothesis = live
                                 if (hypothesis.isNotEmpty()) {
-                                    stage.onPartial(hypothesis)
-                                    send(
-                                        Caption(
-                                            originalText = hypothesis,
-                                            translatedText = stage.translationForCurrentSentence(),
-                                            isFinal = false,
-                                            mode = Caption.CaptureMode.AUDIO,
-                                        )
-                                    )
+                                    val id = stage.onPartial(hypothesis)
+                                    send(audioCaption(hypothesis, stage.translationFor(id), isFinal = false, id))
                                 }
                             } else if (live.isNotEmpty()) {
                                 processPartialResult("", live)?.let { send(it) }
@@ -773,12 +779,7 @@ class SublySession internal constructor(
             BenchLog.metric(
                 "translate_skip kind=partial reason=engine src_len=${tentativeSentence.length}"
             )
-            return Caption(
-                originalText = tentativeSentence,
-                translatedText = tentativeSentence,
-                isFinal = false,
-                mode = Caption.CaptureMode.AUDIO,
-            )
+            return audioCaption(tentativeSentence, tentativeSentence, isFinal = false, currentSentenceId.get())
         }
 
         // Split at the last sentence terminator: everything before it is
@@ -821,12 +822,7 @@ class SublySession internal constructor(
             .filter { it.isNotEmpty() }
             .joinToString(" ")
 
-        return Caption(
-            originalText = tentativeSentence,
-            translatedText = translation,
-            isFinal = false,
-            mode = Caption.CaptureMode.AUDIO,
-        )
+        return audioCaption(tentativeSentence, translation, isFinal = false, currentSentenceId.get())
     }
 
     /** Index just past the last sentence terminator, or 0 if there is none. */
@@ -896,13 +892,14 @@ class SublySession internal constructor(
             .trim()
             .replace(MULTI_SPACE, " ")
 
-    private suspend fun buildFinalCaption(sentence: String, kind: String): Caption =
-        Caption(
-            originalText = sentence,
-            translatedText = translateFinalOrThrow(sentence, kind),
-            isFinal = true,
-            mode = Caption.CaptureMode.AUDIO,
-        )
+    private suspend fun buildFinalCaption(sentence: String, kind: String): Caption {
+        // Taken before translating: speech that resumes meanwhile is the next sentence.
+        val id = currentSentenceId.getAndIncrement()
+        return audioCaption(sentence, translateFinalOrThrow(sentence, kind), isFinal = true, id)
+    }
+
+    private fun audioCaption(source: String, translation: String, isFinal: Boolean, sentenceId: Long) =
+        Caption(source, translation, isFinal, Caption.CaptureMode.AUDIO, sentenceId)
 
     private suspend fun translateFinalOrThrow(text: String, kind: String): String {
         val startNanos = System.nanoTime()

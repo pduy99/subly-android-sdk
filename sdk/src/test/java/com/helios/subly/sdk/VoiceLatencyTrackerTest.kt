@@ -20,8 +20,8 @@ class VoiceLatencyTrackerTest {
         block()
     }
 
-    private fun partial(src: String, dst: String) = Caption(src, dst, isFinal = false, mode = Caption.CaptureMode.AUDIO)
-    private fun final(src: String, dst: String) = Caption(src, dst, isFinal = true, mode = Caption.CaptureMode.AUDIO)
+    private fun partial(src: String, dst: String) = Caption(src, dst, isFinal = false, mode = Caption.CaptureMode.AUDIO, sentenceId = 0)
+    private fun final(src: String, dst: String) = Caption(src, dst, isFinal = true, mode = Caption.CaptureMode.AUDIO, sentenceId = 0)
 
     private fun field(line: String, name: String) = Regex("$name=(\\S+)").find(line)!!.groupValues[1]
 

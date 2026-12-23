@@ -30,11 +30,20 @@ sealed interface TranslationState {
      *   are completed clause translations and will not change again for this
      *   sentence; only the rest is still being generated. UIs should render
      *   the two separately so settled text never reflows.
+     * @property sentenceId see [com.helios.subly.core.model.Caption.sentenceId].
      */
-    data class Partial(val source: String, val text: String, val stableLength: Int) : TranslationState
+    data class Partial(
+        val source: String,
+        val text: String,
+        val stableLength: Int,
+        val sentenceId: Long,
+    ) : TranslationState
 
-    /** A completed sentence and its translation. */
-    data class Finalized(val source: String, val text: String) : TranslationState
+    /**
+     * A completed sentence and its translation, or several that were
+     * translated as one, under the [sentenceId] of the last.
+     */
+    data class Finalized(val source: String, val text: String, val sentenceId: Long) : TranslationState
 
     /** Translating [source] failed; the stream carries on with the next sentence. */
     data class Failed(val source: String, val error: Throwable) : TranslationState
@@ -107,6 +116,7 @@ class StreamingTranslationStage(
     private val translator: IncrementalTranslator,
     private val policy: WaitKPolicy,
     private val livePreview: Boolean = false,
+    firstSentenceId: Long = 0,
     private val onState: suspend (TranslationState) -> Unit = {},
     private val onMetric: (StageMetric) -> Unit = {},
     private val nanoTime: () -> Long = System::nanoTime,
@@ -137,17 +147,17 @@ class StreamingTranslationStage(
     private var finished = false
 
     /** Sentence the recogniser is on. Advances on every [onFinal]. */
-    private var inputSentenceId = 0L
+    private var inputSentenceId = firstSentenceId
 
     /**
      * Newest sentence the recogniser has produced a hypothesis for. A sentence
      * stays "on screen" until speech for a later one begins, so its final
      * translation still streams live after its ASR final.
      */
-    private var liveSentenceId = 0L
+    private var liveSentenceId = firstSentenceId
 
     /** Sentence the worker is on, and its translation so far. Worker only. */
-    private var workerSentenceId = 0L
+    private var workerSentenceId = firstSentenceId
     private var workerTranslation = ""
 
     private var segment: TranslationSegment? = null
@@ -178,18 +188,24 @@ class StreamingTranslationStage(
     val forcedCommits: Int get() = synchronized(lock) { buffer.forcedCommits }
 
     /**
-     * Translation available for the sentence currently being spoken, for
-     * callers that render a partial caption on every hypothesis. Empty when
-     * the worker is still busy with an earlier sentence.
+     * Live translation of [sentenceId], for callers that render a partial
+     * caption on every hypothesis. Empty while the worker has not reached that
+     * sentence, or once it has moved on to a later one.
      */
-    fun translationForCurrentSentence(): String = synchronized(lock) {
-        if (shownSentenceId == inputSentenceId) shownTranslation else ""
+    fun translationFor(sentenceId: Long): String = synchronized(lock) {
+        if (shownSentenceId == sentenceId) shownTranslation else ""
     }
 
-    /** Feeds the latest hypothesis of the sentence being spoken. Never blocks. */
-    fun onPartial(hypothesis: String) {
+    /**
+     * Feeds the latest hypothesis of the sentence being spoken. Never blocks.
+     *
+     * @return the id of that sentence.
+     */
+    fun onPartial(hypothesis: String): Long {
+        val sentenceId: Long
         synchronized(lock) {
-            if (finished) return
+            sentenceId = inputSentenceId
+            if (finished) return sentenceId
             liveSentenceId = inputSentenceId
             previewSource = hypothesis
             previewSourceSentenceId = inputSentenceId
@@ -197,7 +213,7 @@ class StreamingTranslationStage(
             val delta = buffer.onPartial(hypothesis) ?: run {
                 // Nothing to commit, but an idle worker may preview it.
                 if (livePreview) wakeUp.trySend(Unit)
-                return
+                return sentenceId
             }
             queue.addLast(Commit(delta, hypothesis, inputSentenceId, nanoTime()))
             if (buffer.forcedCommits > forcedBefore) {
@@ -205,18 +221,26 @@ class StreamingTranslationStage(
             }
         }
         wakeUp.trySend(Unit)
+        return sentenceId
     }
 
-    /** Closes the current sentence with its final text. Never blocks. */
-    fun onFinal(sentence: String) {
-        if (sentence.isBlank()) return
+    /**
+     * Closes the current sentence with its final text. Never blocks.
+     *
+     * @return the id of that sentence, or null if there was nothing to close.
+     */
+    fun onFinal(sentence: String): Long? {
+        if (sentence.isBlank()) return null
+        val sentenceId: Long
         synchronized(lock) {
-            if (finished) return
+            if (finished) return null
+            sentenceId = inputSentenceId
             queue.addLast(Final(sentence, buffer.onFinal(sentence), inputSentenceId, nanoTime()))
             inputSentenceId++
             previewSource = ""
         }
         wakeUp.trySend(Unit)
+        return sentenceId
     }
 
     /** No more input. [run] returns once the queue is drained. */
@@ -439,7 +463,7 @@ class StreamingTranslationStage(
             reportFinalTtft()
             val text = segment?.translation ?: workerTranslation
             onMetric(StageMetric(StageMetric.Kind.FINAL, elapsedMs(final.enqueuedAt), final.sentence.length))
-            publish(TranslationState.Finalized(final.sentence, text))
+            publish(TranslationState.Finalized(final.sentence, text, final.sentenceId))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -560,7 +584,7 @@ class StreamingTranslationStage(
             shownTranslation = text
             shownSentenceId = sentenceId
         }
-        publish(TranslationState.Partial(source, text, stableLength.coerceAtMost(text.length)))
+        publish(TranslationState.Partial(source, text, stableLength.coerceAtMost(text.length), sentenceId))
     }
 
     private suspend fun publish(state: TranslationState) {

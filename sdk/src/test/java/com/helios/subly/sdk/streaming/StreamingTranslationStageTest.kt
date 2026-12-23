@@ -217,9 +217,9 @@ class StreamingTranslationStageTest {
 
         assertEquals(
             listOf(
-                TranslationState.Partial("the man.", "le", 0),
-                TranslationState.Partial("the man.", "le homme", 0),
-                TranslationState.Finalized("the man.", "le homme"),
+                TranslationState.Partial("the man.", "le", 0, sentenceId = 0),
+                TranslationState.Partial("the man.", "le homme", 0, sentenceId = 0),
+                TranslationState.Finalized("the man.", "le homme", sentenceId = 0),
             ),
             states,
         )
@@ -262,6 +262,7 @@ class StreamingTranslationStageTest {
         assertEquals(listOf("the man.", "a man. the door."), translator.appends)
         val finals = states.filterIsInstance<TranslationState.Finalized>()
         assertEquals(listOf("the man.", "a man. the door."), finals.map { it.source })
+        assertEquals("a merged final closes its last sentence", listOf(0L, 2L), finals.map { it.sentenceId })
         assertEquals(2L, metrics.single { it.kind == StageMetric.Kind.MERGED_FINALS }.ms)
     }
 
@@ -341,11 +342,11 @@ class StreamingTranslationStageTest {
         stage.onPartial("the man who lives next")
         advanceUntilIdle()
         assertEquals("only one preview has these words", emptyList<String>(), states.partialTexts())
-        assertEquals("le homme qui", stage.translationForCurrentSentence())
+        assertEquals("le homme qui", stage.translationFor(0))
 
         stage.onPartial("the man who lives next door a")
         advanceUntilIdle()
-        assertEquals("le homme qui habite à côté", stage.translationForCurrentSentence())
+        assertEquals("le homme qui habite à côté", stage.translationFor(0))
         assertTrue("the caption shrank: $states", states.partialTexts().all { it.startsWith("le homme qui") })
 
         stage.finish()

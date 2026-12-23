@@ -247,4 +247,63 @@ class IncrementalTranslatorSessionTest {
         assertEquals("the man who lives next", translator.appends.first())
         assertEquals("the man who lives next door.", translator.appends.last())
     }
+
+    /** Two sentences, the second starting while the first is still being translated. */
+    private class TwoSentenceAsr : SublyAsr {
+        override fun transcribe(frames: Flow<AudioFrame>): Flow<AsrResult> = flow {
+            emit(AsrResult.Partial("the man who lives next"))
+            delay(600)
+            emit(AsrResult.Final("the man who lives next door."))
+            emit(AsrResult.Partial("another sentence"))
+            delay(1_000)
+            emit(AsrResult.Final("another sentence begins."))
+        }
+
+        override fun prepareModel(config: LanguageConfig): Flow<ModelPrepState> = flowOf(ModelPrepState.Ready)
+        override fun release() = Unit
+        override fun supportedLanguages(): List<String> = listOf("en")
+    }
+
+    private fun checkSentenceIds(translator: SublyTranslator) {
+        val session = SublySession(
+            initialConfig = LanguageConfig(source = "en", target = "fr"),
+            audioCapture = FakeCapture(),
+            asrEngine = TwoSentenceAsr(),
+            translationEngine = translator,
+            restorePunctuation = false,
+        )
+        val captions = CopyOnWriteArrayList<Caption>()
+        runBlocking {
+            val collector = launch(Dispatchers.Default) { session.captions.collect { captions += it } }
+            delay(100)
+            repeat(2) { run ->
+                session.start()
+                withTimeout(10_000) { while (captions.count { it.isFinal } < 2 * (run + 1)) delay(20) }
+                session.stop()
+                delay(100)
+            }
+            collector.cancel()
+            session.close()
+        }
+
+        val finals = captions.filter { it.isFinal }
+        assertEquals("ids go on after a restart", listOf(0L, 1L, 2L, 3L), finals.map { it.sentenceId })
+        for (caption in captions) {
+            val first = caption.originalText.startsWith("the man")
+            assertEquals("$caption", if (first) 0L else 1L, caption.sentenceId % 2)
+        }
+    }
+
+    @Test
+    fun `captions say which sentence they belong to`() = checkSentenceIds(SlowIncrementalTranslator(generationMs = 300))
+
+    @Test
+    fun `captions say which sentence they belong to, with a translator that takes partials`() = checkSentenceIds(
+        object : SublyTranslator {
+            override suspend fun translate(text: String): String = text.uppercase()
+            override fun prepareModel(config: LanguageConfig): Flow<ModelPrepState> = flowOf(ModelPrepState.Ready)
+            override fun release() = Unit
+            override fun supportedLanguages(): List<String> = listOf("en", "fr")
+        },
+    )
 }

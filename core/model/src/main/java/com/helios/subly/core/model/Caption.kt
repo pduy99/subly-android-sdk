@@ -22,6 +22,17 @@ data class Caption(
     val isFinal: Boolean,
     /** Which capture pipeline produced this caption. */
     val mode: CaptureMode,
+    /**
+     * Which sentence this is. Ids grow in spoken order and are never reused
+     * for another finished sentence, also across restarts of one session.
+     *
+     * A sentence is still being translated when the next one starts, so
+     * partials of two sentences can be live at once: replace a partial only
+     * with a caption of the same id. A final closes its own sentence and every
+     * earlier one, because sentences that queue up are translated as one; a
+     * partial that arrives after that is out of date.
+     */
+    val sentenceId: Long,
 ) {
     enum class CaptureMode { AUDIO, VISION }
 }

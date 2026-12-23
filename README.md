@@ -159,8 +159,8 @@ Don't drive your overlay from `state`, and don't infer engine health from `capti
 
 ### Partial vs final captions
 
-- `Caption(isFinal = false)` — a live hypothesis for the sentence in progress. **Replace** the currently displayed partial with each new one; never append.
-- `Caption(isFinal = true)` — a completed unit, safe to append to history / persist. How finals are formed depends on the engine: streaming engines (Sherpa) emit each endpoint utterance one-to-one for the lowest latency, while chunked engines (Whisper) and the other pooled engines assemble finals into complete sentences first — finalized on punctuation or after 28 words, whichever comes first.
+- `Caption(isFinal = false)` — a live hypothesis for the sentence in progress. **Replace** the displayed partial of the same `sentenceId` with each new one; never append. The next sentence can start while the previous one is still being translated, so two partials can be live at once.
+- `Caption(isFinal = true)` — a completed unit, safe to append to history / persist. It closes its own `sentenceId` and every earlier one: drop their partials, and any that still arrive. How finals are formed depends on the engine: streaming engines (Sherpa) emit each endpoint utterance one-to-one for the lowest latency, while chunked engines (Whisper) and the other pooled engines assemble finals into complete sentences first — finalized on punctuation or after 28 words, whichever comes first.
 
 Note: all three engines emit partials + finals. Sherpa and Vosk partials arrive at a ~200 ms cadence (Vosk debounced); Whisper partials are re-transcriptions of the utterance-in-progress emitted every ~800 ms of speech. Build your overlay to handle both shapes.
 
